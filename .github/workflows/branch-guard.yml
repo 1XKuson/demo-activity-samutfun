@@ -1,0 +1,70 @@
+name: Branch guard
+
+# Free-plan stand-in for branch protection on `sit` and `prod`:
+# - Deleted? Recreate it at the commit it pointed to, and open an issue.
+# - Force-pushed? Open an issue with the old head so it can be put back.
+#   (Not undone automatically: a reset can be on purpose.)
+# The delete trigger runs this file from the default branch, so it must be there.
+on:
+  delete:
+  push:
+    branches: [sit, prod]
+
+permissions:
+  contents: write # recreate the branch
+  issues: write
+
+jobs:
+  restore-deleted:
+    if: github.event_name == 'delete' && github.event.ref_type == 'branch' && contains(fromJSON('["sit","prod"]'), github.event.ref)
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BRANCH: ${{ github.event.ref }}
+      ACTOR: ${{ github.actor }}
+    steps:
+      - name: Recreate the branch and open an issue
+        run: |
+          # The deletion can take a few seconds to show up in the activity log.
+          sha=""
+          for _ in 1 2 3 4 5 6; do
+            sha=$(gh api "repos/$GH_REPO/activity?ref=refs/heads/$BRANCH&activity_type=branch_deletion&per_page=1" --jq '.[0].before // empty' || true)
+            [ -n "$sha" ] && break
+            sleep 10
+          done
+          if [ -z "$sha" ]; then
+            gh issue create --title "\`$BRANCH\` was deleted and could not be restored" \
+              --body "Deleted by $ACTOR. The activity log had no commit for it, so recreate it by hand from a local clone: \`git push origin <sha>:refs/heads/$BRANCH\`."
+            exit 1
+          fi
+          gh api "repos/$GH_REPO/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$sha" --silent
+          gh issue create --title "\`$BRANCH\` was deleted and has been restored" \
+            --body "Deleted by $ACTOR. Recreated at $sha by the Branch guard workflow. Check that nothing merged into \`$BRANCH\` is missing. To delete \`$BRANCH\` on purpose, disable this workflow first."
+
+  report-force-push:
+    if: github.event_name == 'push' && github.event.forced
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BRANCH: ${{ github.ref_name }}
+      ACTOR: ${{ github.actor }}
+      BEFORE: ${{ github.event.before }}
+      AFTER: ${{ github.event.after }}
+      COMPARE: ${{ github.event.compare }}
+    steps:
+      - name: Open an issue
+        run: |
+          gh issue create --title "\`$BRANCH\` was force-pushed" --body "$(cat <<EOF
+          Force-pushed by $ACTOR: \`${BEFORE:0:7}\` → \`${AFTER:0:7}\`. Commits that were on \`$BRANCH\` may no longer be on it.
+
+          Compare: $COMPARE
+
+          If this was not on purpose, put the old head back from a local clone:
+          \`\`\`
+          git fetch origin $BEFORE
+          git push --force origin $BEFORE:refs/heads/$BRANCH
+          \`\`\`
+          EOF
+          )"
